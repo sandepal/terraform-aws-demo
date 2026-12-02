@@ -1,0 +1,473 @@
+name: Terraform Deploy
+
+# Manual run: deploy the `terraform` branch to AWS through the HCP Terraform
+# HTTP API (no Terraform CLI on the runner).
+#
+#   1. Validate the workspace settings, package terraform/ and upload it
+#   2. Create ONE run (auto-apply disabled)
+#   3. Wait for the plan, then for manual approval in the HCP Terraform UI
+#   4. Monitor the run until the apply completes
+#   5. Read the Terraform outputs and expose them as job outputs
+#
+# There is no automatic cleanup: if this workflow fails or is cancelled while
+# the run is waiting for approval, the run stays in HCP Terraform and holds the
+# workspace lock until someone discards it there.
+#
+# AWS access comes from HCP Terraform dynamic credentials on the workspace;
+# no AWS credentials are used here.
+# Requires secret TF_API_TOKEN (a user or team token; organization tokens
+# cannot create configuration versions or runs).
+
+# Started by hand from the Actions tab; nothing triggers it automatically.
+on:
+  workflow_dispatch:
+
+# The job only reads this repository (checkout); all changes happen in HCP Terraform.
+permissions:
+  contents: read
+
+# Only one deploy at a time. A second one queues instead of cancelling the first,
+# so a run that is already planning or applying is never interrupted.
+concurrency:
+  group: terraform-deploy
+  cancel-in-progress: false
+
+# Values shared by every step. Change the organization/workspace here.
+env:
+  TF_HOSTNAME: app.terraform.io
+  TF_ORGANIZATION: ibm-sandepal-org
+  TF_WORKSPACE_NAME: aws-infrastructure-test
+  # Folder on the terraform branch whose contents are uploaded.
+  CONFIG_DIR: terraform
+  # How long to wait for someone to approve the plan in the HCP Terraform UI.
+  APPROVAL_TIMEOUT_MINUTES: "60"
+  # Seconds between run-status checks while waiting.
+  POLL_INTERVAL_SECONDS: "10"
+
+jobs:
+  deploy:
+    name: Deploy via HCP Terraform API
+    runs-on: ubuntu-latest
+    # Upper limit for the whole job: 60 min approval wait + plan, apply and polling.
+    timeout-minutes: 120
+
+    env:
+      # API token from the repository secrets, used by every API call below.
+      TF_API_TOKEN: ${{ secrets.TF_API_TOKEN }}
+
+    # Values for a later job (e.g. Ansible), read as needs.deploy.outputs.<name>.
+    # They are set by the "Retrieve Terraform outputs" step and can be empty.
+    outputs:
+      run_id: ${{ steps.outputs.outputs.run_id }}
+      instance_id: ${{ steps.outputs.outputs.instance_id }}
+      public_ip: ${{ steps.outputs.outputs.public_ip }}
+      public_dns: ${{ steps.outputs.outputs.public_dns }}
+
+    steps:
+      # Get the Terraform code. The workflow file lives on main, but the code
+      # to deploy is on the terraform branch.
+      - name: Checkout Terraform branch
+        uses: actions/checkout@v4
+        with:
+          ref: terraform
+
+      # Remember which terraform-branch commit is being deployed, for the run message.
+      - name: Capture Terraform branch commit
+        run: |
+          set -euo pipefail
+          # GITHUB_SHA is the commit of the branch the workflow was started
+          # from (main), not the checked-out terraform branch.
+          sha=$(git rev-parse --short HEAD)
+          echo "Terraform branch commit: $sha"
+          echo "TERRAFORM_SHA=$sha" >> "$GITHUB_ENV"
+
+      # Writes a small shell library (hcp.sh) that later steps load with `source`.
+      # Each step is a separate shell, so shared code has to go through a file.
+      - name: Create HCP Terraform API helper
+        run: |
+          set -euo pipefail
+          # Hide the token in logs, in case it is ever printed by mistake.
+          echo "::add-mask::$TF_API_TOKEN"
+          cat > "$RUNNER_TEMP/hcp.sh" <<'HELPER'
+          BASE="https://${TF_HOSTNAME}/api/v2"
+
+          # hcp_api METHOD URL [extra curl args...]
+          # Prints the response body on 2xx. On any other result it logs the
+          # HTTP status and the API error detail to stderr and returns 1.
+          # Only GET requests are retried (network errors, 429, 5xx); every
+          # other method is sent exactly once so a lost response can never
+          # cause a duplicate resource (e.g. a second run).
+          # The token is only sent in the Authorization header and is never
+          # printed. HCP_API_LOG_LEVEL (error|warning) sets the annotation level.
+          hcp_api() {
+            local method="$1" url="$2"
+            shift 2
+            local attempts=1 i code detail body_file
+            [ "$method" = "GET" ] && attempts=3
+            body_file=$(mktemp)
+            for i in $(seq 1 "$attempts"); do
+              code=$(curl -sS -o "$body_file" -w '%{http_code}' -X "$method" \
+                -H "Authorization: Bearer ${TF_API_TOKEN}" \
+                -H "Content-Type: application/vnd.api+json" \
+                "$@" "$url") || code="000"
+              case "$code" in
+                2??) cat "$body_file"; rm -f "$body_file"; return 0 ;;
+              esac
+              if [ "$i" -lt "$attempts" ] && { [ "$code" = "000" ] || [ "$code" = "429" ] || [ "${code:0:1}" = "5" ]; }; then
+                sleep $((i * 3))
+                continue
+              fi
+              break
+            done
+            detail=$(jq -r '[.errors[]? | "\(.status // "") \(.title // ""): \(.detail // "")"] | join("; ")' "$body_file" 2>/dev/null || true)
+            [ -n "$detail" ] || detail=$(head -c 1000 "$body_file" | tr '\n' ' ')
+            echo "::${HCP_API_LOG_LEVEL:-error}::HCP Terraform API ${method} ${url#"$BASE"} failed: HTTP ${code} - ${detail:0:1000}" >&2
+            rm -f "$body_file"
+            return 1
+          }
+          HELPER
+
+      # Build the archive HCP Terraform expects: the .tf files must sit at the
+      # root of the tar.gz, so the archive is created from inside terraform/.
+      - name: Package configuration
+        run: |
+          set -euo pipefail
+          test -d "$CONFIG_DIR"
+          tar -czf "$RUNNER_TEMP/config.tar.gz" \
+            --exclude='.terraform' \
+            --exclude='*.tfstate' \
+            --exclude='*.tfstate.*' \
+            -C "$CONFIG_DIR" .
+          echo "Packaged files:"
+          tar -tzf "$RUNNER_TEMP/config.tar.gz"
+
+      # Stop early, before uploading anything, if the workspace is set up in a
+      # way that would make this API-driven deploy fail or apply without approval.
+      - name: Validate workspace settings
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/hcp.sh"
+
+          # Read the workspace and pull out the settings we care about.
+          ws=$(hcp_api GET "$BASE/organizations/$TF_ORGANIZATION/workspaces/$TF_WORKSPACE_NAME")
+          ws_id=$(jq -r '.data.id' <<<"$ws")
+          vcs=$(jq -c '.data.attributes["vcs-repo"] // empty' <<<"$ws")
+          exec_mode=$(jq -r '.data.attributes["execution-mode"] // ""' <<<"$ws")
+          workdir=$(jq -r '.data.attributes["working-directory"] // ""' <<<"$ws")
+          auto_apply=$(jq -r '.data.attributes["auto-apply"]' <<<"$ws")
+          tf_version=$(jq -r '.data.attributes["terraform-version"] // ""' <<<"$ws")
+
+          echo "Workspace:         $TF_ORGANIZATION/$TF_WORKSPACE_NAME ($ws_id)"
+          echo "VCS repository:    $([ -n "$vcs" ] && echo connected || echo 'not connected')"
+          echo "Execution mode:    $exec_mode"
+          echo "Working directory: '${workdir}'"
+          echo "Auto-apply:        $auto_apply"
+          echo "Terraform version: $tf_version"
+
+          # Collect every problem first so the user sees all of them in one run.
+          problems=()
+          if [ -n "$vcs" ]; then
+            problems+=("A VCS repository is connected. Disconnect it (Settings > Version Control) so the workspace accepts API-uploaded configuration.")
+          fi
+          if [ "$exec_mode" = "local" ]; then
+            problems+=("Execution mode is 'local', so HCP Terraform will not execute runs. Change it to Remote or Agent under Settings > General > Execution Mode.")
+          fi
+          if [ -n "$workdir" ]; then
+            problems+=("Terraform working directory is '$workdir', expected empty. The uploaded archive already has the contents of '$CONFIG_DIR/' at its root. Clear it under Settings > General > Terraform Working Directory.")
+          fi
+          if [ "$auto_apply" != "false" ]; then
+            problems+=("Auto apply is enabled. Disable it (Settings > General > Apply Method: Manual apply) so the apply waits for manual approval.")
+          fi
+
+          # Any problem stops the workflow here. No upload and no run have happened yet.
+          if [ "${#problems[@]}" -gt 0 ]; then
+            for p in "${problems[@]}"; do
+              echo "::error title=Workspace setting must be changed::$p"
+            done
+            echo "::error::Workspace $TF_ORGANIZATION/$TF_WORKSPACE_NAME has ${#problems[@]} incorrect setting(s). Nothing was uploaded and no run was created."
+            exit 1
+          fi
+          echo "Workspace settings are valid."
+          # Save the ID for later steps (GITHUB_ENV carries values between steps).
+          echo "WORKSPACE_ID=$ws_id" >> "$GITHUB_ENV"
+
+      # Two-part upload: ask HCP Terraform for a configuration version (it
+      # returns a one-time upload URL), then PUT the archive to that URL.
+      - name: Upload configuration version
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/hcp.sh"
+
+          # auto-queue-runs=false: the run is created explicitly in the next step,
+          # so exactly one run exists. speculative=false: this version can be applied.
+          cv=$(hcp_api POST "$BASE/workspaces/$WORKSPACE_ID/configuration-versions" \
+            -d '{"data":{"type":"configuration-versions","attributes":{"auto-queue-runs":false,"speculative":false}}}')
+          cv_id=$(jq -r '.data.id' <<<"$cv")
+          upload_url=$(jq -r '.data.attributes["upload-url"]' <<<"$cv")
+          echo "::add-mask::$upload_url"
+          echo "Configuration version: $cv_id"
+
+          # The upload URL is pre-signed: do not send the API token to it.
+          # Uploading the same archive again is idempotent, so retries are safe.
+          resp="$RUNNER_TEMP/upload-response.txt"
+          code=$(curl -sS --retry 3 -o "$resp" -w '%{http_code}' -X PUT \
+            -H "Content-Type: application/octet-stream" \
+            --data-binary @"$RUNNER_TEMP/config.tar.gz" "$upload_url") || code="000"
+          case "$code" in
+            2??) echo "Archive uploaded (HTTP $code)." ;;
+            *)
+              echo "::error::Configuration upload failed: HTTP $code - $(head -c 500 "$resp" 2>/dev/null | tr '\n' ' ')"
+              exit 1 ;;
+          esac
+
+          # HCP Terraform unpacks the archive asynchronously. Wait (up to
+          # 30 x 5 s) until it reports "uploaded" before creating a run from it.
+          for i in $(seq 1 30); do
+            status=$(hcp_api GET "$BASE/configuration-versions/$cv_id" | jq -r '.data.attributes.status')
+            echo "Configuration version status: $status"
+            case "$status" in
+              uploaded) break ;;
+              errored)
+                echo "::error::Configuration version processing failed."
+                exit 1 ;;
+            esac
+            if [ "$i" -eq 30 ]; then
+              echo "::error::Timed out waiting for the configuration version to be processed."
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "CV_ID=$cv_id" >> "$GITHUB_ENV"
+
+      # Create the one and only run for the uploaded configuration.
+      - name: Create run
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/hcp.sh"
+
+          # Request body (JSON:API format). "auto-apply": false means the apply
+          # waits for a person to approve; "is-destroy": false makes it a normal run.
+          body=$(jq -n --arg ws "$WORKSPACE_ID" --arg cv "$CV_ID" \
+            --arg msg "GitHub Actions run ${GITHUB_RUN_ID} (${GITHUB_REPOSITORY}@terraform:${TERRAFORM_SHA})" '{
+              data: {
+                type: "runs",
+                attributes: {message: $msg, "auto-apply": false, "is-destroy": false},
+                relationships: {
+                  workspace: {data: {type: "workspaces", id: $ws}},
+                  "configuration-version": {data: {type: "configuration-versions", id: $cv}}
+                }
+              }
+            }')
+
+          # The POST is sent exactly once (hcp_api never retries it, and it is
+          # never sent again below). If it fails, the response may simply have
+          # been lost after HCP Terraform created the run, so poll the workspace
+          # runs for up to 30 seconds for a run on this configuration version
+          # and reuse it instead of creating a second one.
+          if run=$(HCP_API_LOG_LEVEL=warning hcp_api POST "$BASE/runs" -d "$body"); then
+            run_id=$(jq -r '.data.id // empty' <<<"$run")
+          else
+            echo "::warning::Run creation request failed; polling for up to 30 seconds for a run on configuration version $CV_ID (no second create request will be sent)."
+            run_id=""
+            deadline=$((SECONDS + 30))
+            while :; do
+              runs=$(HCP_API_LOG_LEVEL=warning hcp_api GET "$BASE/workspaces/$WORKSPACE_ID/runs?page%5Bsize%5D=20") || runs=""
+              run_id=$(jq -r --arg cv "$CV_ID" '[.data[]? | select(.relationships["configuration-version"].data.id == $cv)][0].id // empty' <<<"$runs" 2>/dev/null || true)
+              [ -n "$run_id" ] && break
+              [ "$SECONDS" -ge "$deadline" ] && break
+              sleep 5
+            done
+            if [ -z "$run_id" ]; then
+              echo "::error::Run creation failed (see the API warning above) and no run was found for configuration version $CV_ID within 30 seconds. No run was created."
+              exit 1
+            fi
+            echo "::warning::Using the run that already exists for this configuration version: $run_id"
+          fi
+          [ -n "$run_id" ] || { echo "::error::Run creation returned no run ID."; exit 1; }
+
+          echo "Run created: $run_id"
+          echo "RUN_ID=$run_id" >> "$GITHUB_ENV"
+          echo "RUN_URL=https://$TF_HOSTNAME/app/$TF_ORGANIZATION/workspaces/$TF_WORKSPACE_NAME/runs/$run_id" >> "$GITHUB_ENV"
+
+      # Poll the run until it is applied or fails. In between, the run pauses at
+      # "planned" until someone approves it in the HCP Terraform UI.
+      - name: Wait for plan, manual approval and apply
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/hcp.sh"
+
+          echo "Run URL: $RUN_URL"
+          last=""            # last status printed, so each change is logged once
+          announced=""       # last policy-override notice printed
+          approval_since=""  # time the run first started waiting for approval
+          fails=0            # consecutive failed status checks
+
+          while true; do
+            # A short API outage must not fail the deploy: tolerate up to 5
+            # failed checks in a row and give up on the 6th. The approval timer
+            # below keeps running during failed checks.
+            if ! run=$(HCP_API_LOG_LEVEL=warning hcp_api GET "$BASE/runs/$RUN_ID"); then
+              fails=$((fails + 1))
+              if [ "$fails" -ge 6 ]; then
+                echo "::error::Lost contact with HCP Terraform after 6 consecutive failed status checks. See $RUN_URL"
+                exit 1
+              fi
+              sleep "$POLL_INTERVAL_SECONDS"
+              continue
+            fi
+            fails=0
+            status=$(jq -r '.data.attributes.status' <<<"$run")
+            if [ "$status" != "$last" ]; then
+              echo "[$(date -u +%H:%M:%S)] run status: $status"
+              last="$status"
+            fi
+
+            # Decide what to do for each run status.
+            case "$status" in
+              # --- success ---
+              applied)
+                break ;;
+              planned_and_finished)
+                echo "Plan contains no changes; nothing to apply."
+                break ;;
+
+              # --- failure: stop immediately ---
+              policy_hard_failed|policy_soft_failed)
+                echo "::error::Policy check failed (status '$status'). The run cannot be applied. See $RUN_URL"
+                exit 1 ;;
+              errored|canceled|discarded|force_canceled)
+                echo "::error::Run ended with status '$status'. See $RUN_URL"
+                exit 1 ;;
+
+              # --- plan finished: waiting for a person (approval or policy override) ---
+              planned|cost_estimated|policy_checked|policy_override|tf_policy_checked|tf_policy_override|post_plan_completed)
+                # First time here: start the approval timer and print what the
+                # plan will change, so the approver can see it in the log.
+                if [ -z "$approval_since" ]; then
+                  approval_since=$(date +%s)
+                  plan_id=$(jq -r '.data.relationships.plan.data.id // empty' <<<"$run")
+                  if [ -n "$plan_id" ]; then
+                    HCP_API_LOG_LEVEL=warning hcp_api GET "$BASE/plans/$plan_id" | jq -r '.data.attributes |
+                      "Plan: \(.["resource-additions"]) to add, \(.["resource-changes"]) to change, \(.["resource-destructions"]) to destroy"' || true
+                  fi
+                  echo "::notice::Waiting for manual approval in HCP Terraform: $RUN_URL"
+                fi
+                # A policy_override status needs someone with override rights;
+                # say so once, because a normal approval is not enough.
+                case "$status" in
+                  policy_override|tf_policy_override)
+                    if [ "$status" != "$announced" ]; then
+                      echo "::notice::A policy check needs an override by an authorized user in HCP Terraform before the run can be approved: $RUN_URL"
+                      announced="$status"
+                    fi ;;
+                esac
+                # Give up if nobody approves in time. The run is NOT discarded
+                # automatically, so it keeps the workspace locked until someone
+                # approves or discards it in the HCP Terraform UI.
+                waited=$(( $(date +%s) - approval_since ))
+                if [ "$waited" -ge $(( APPROVAL_TIMEOUT_MINUTES * 60 )) ]; then
+                  echo "::error::No approval within $APPROVAL_TIMEOUT_MINUTES minutes (status '$status'). The run is still waiting in HCP Terraform and holds the workspace lock: discard it there if it is no longer needed. $RUN_URL"
+                  exit 1
+                fi ;;
+
+              # --- everything else (pending, planning, confirmed, apply_queued,
+              #     applying, ...) is normal progress: keep monitoring ---
+              *) ;;
+            esac
+            sleep "$POLL_INTERVAL_SECONDS"
+          done
+
+          # Tell the next step how the run ended (applied, or planned_and_finished).
+          echo "FINAL_STATUS=$status" >> "$GITHUB_ENV"
+
+      # Read the instance ID and IP addresses from the new Terraform state and
+      # hand them to later jobs. Missing values only cause warnings.
+      - name: Retrieve Terraform outputs
+        id: outputs
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/hcp.sh"
+          export HCP_API_LOG_LEVEL=warning   # outputs are optional: API problems are warnings
+
+          # All four outputs are optional: a missing, null or empty value is
+          # logged as a warning and passed on as an empty string.
+          # run_id is the HCP Terraform run ID saved by the "Create run" step.
+          run_id="${RUN_ID:-}"
+          instance_id=""
+          public_ip=""
+          public_dns=""
+
+          # Wait until the workspace's current state version
+          #   (a) was created by this run (only required after an apply), and
+          #   (b) has resources-processed = true,
+          # so outputs are never read from an older or half-processed state.
+          # If the plan had no changes there is no state from this run, so only
+          # (b) is required and the existing state's outputs are used.
+          # After an apply, state is saved a little later, so check up to 30 times
+          # (10 s apart). With no changes, nothing new is written: check once.
+          sv_id=""
+          attempts=30; [ "$FINAL_STATUS" = "applied" ] || attempts=1
+          for i in $(seq 1 "$attempts"); do
+            sv=$(hcp_api GET "$BASE/workspaces/$WORKSPACE_ID/current-state-version") || sv=""
+            sv_run=$(jq -r '.data.relationships.run.data.id // empty' <<<"${sv:-null}" 2>/dev/null || true)
+            sv_processed=$(jq -r '.data.attributes["resources-processed"] // false' <<<"${sv:-null}" 2>/dev/null || true)
+            if [ "$sv_processed" = "true" ] && { [ "$FINAL_STATUS" != "applied" ] || [ "$sv_run" = "$RUN_ID" ]; }; then
+              sv_id=$(jq -r '.data.id' <<<"$sv")
+              break
+            fi
+            echo "Waiting for state processing (attempt $i/$attempts): state run='${sv_run:-none}', resources-processed=${sv_processed:-unknown}"
+            if [ "$i" -lt "$attempts" ]; then sleep 10; fi
+          done
+
+          # No usable state version: warn and leave all outputs empty (not an error).
+          # Otherwise read the outputs of the state version found above.
+          if [ -z "$sv_id" ]; then
+            if [ "$FINAL_STATUS" = "applied" ]; then
+              echo "::warning::The state version for run $RUN_ID was not ready (run ID match and resources-processed=true) after $attempts attempts (about 5 minutes); skipping Terraform outputs."
+            else
+              echo "::warning::No processed state version exists for the workspace (the plan had no changes to apply); skipping Terraform outputs."
+            fi
+          else
+            echo "State version: $sv_id"
+            outs=$(hcp_api GET "$BASE/state-versions/$sv_id/outputs") || outs=""
+            if [ -z "$outs" ]; then
+              echo "::warning::Could not retrieve Terraform outputs from HCP Terraform."
+            else
+              # get <name>: print the value of one Terraform output, or nothing.
+              get() { jq -r --arg n "$1" '.data[]? | select(.attributes.name == $n) | .attributes.value // empty' <<<"$outs" 2>/dev/null | tr -d '\r\n' || true; }
+              instance_id=$(get instance_id)
+              public_ip=$(get public_ip)
+              public_dns=$(get public_dns)
+            fi
+          fi
+
+          [ -n "$run_id" ]      || echo "::warning::run_id is not available."
+          [ -n "$instance_id" ] || echo "::warning::Terraform output 'instance_id' is missing, null or empty."
+          [ -n "$public_ip" ]   || echo "::warning::Terraform output 'public_ip' is missing, null or empty."
+          [ -n "$public_dns" ]  || echo "::warning::Terraform output 'public_dns' is missing, null or empty."
+
+          # Publish the values as step outputs; the job's `outputs:` block above
+          # forwards them to later jobs. Empty values are written as empty strings.
+          {
+            echo "run_id=$run_id"
+            echo "instance_id=$instance_id"
+            echo "public_ip=$public_ip"
+            echo "public_dns=$public_dns"
+          } >> "$GITHUB_OUTPUT"
+
+          # Also show the values on the workflow run's summary page.
+          {
+            echo "### Terraform deployment"
+            echo ""
+            echo "| Output | Value |"
+            echo "| --- | --- |"
+            echo "| Run | [$run_id](${RUN_URL:-}) |"
+            echo "| instance_id | \`$instance_id\` |"
+            echo "| public_ip | \`$public_ip\` |"
+            echo "| public_dns | \`$public_dns\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "run_id=$run_id"
+          echo "instance_id=$instance_id"
+          echo "public_ip=$public_ip"
+          echo "public_dns=$public_dns"

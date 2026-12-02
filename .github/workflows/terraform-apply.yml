@@ -1,0 +1,44 @@
+name: Terraform Apply
+
+# Manual run: provision via HCP Terraform. The apply is executed remotely and
+# requires manual approval in the HCP Terraform UI.
+# AWS access comes from HCP Terraform dynamic credentials on the workspace;
+# no AWS credentials are used here.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apply:
+    name: Apply via HCP Terraform
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Terraform branch
+        uses: actions/checkout@v4
+        with:
+          ref: terraform
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.2
+
+      - name: Configure HCP Terraform credentials
+        env:
+          TF_API_TOKEN: ${{ secrets.TF_API_TOKEN }}
+        run: |
+          echo "::add-mask::$TF_API_TOKEN"
+          echo "TF_TOKEN_app_terraform_io=$TF_API_TOKEN" >> "$GITHUB_ENV"
+
+      - name: Terraform init
+        working-directory: terraform
+        run: terraform init -input=false
+
+      - name: Terraform apply (manual approval in HCP Terraform)
+        working-directory: terraform
+        timeout-minutes: 60
+        run: terraform apply -input=false
