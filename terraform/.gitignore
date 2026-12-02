@@ -1,0 +1,13 @@
+# Terraform local state and provider downloads
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# Crash logs
+crash.log
+crash.*.log
+
+# Actual variable files (may contain secrets); keep the example
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
