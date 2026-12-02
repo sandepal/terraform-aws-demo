@@ -1,0 +1,29 @@
+# deny-t2-large.sentinel
+#
+# Rejects any Terraform plan that creates or updates an AWS EC2 instance
+# (aws_instance) with instance_type "t2.large". All other instance types pass.
+
+import "tfplan/v2" as tfplan
+
+# The one instance type that is not allowed.
+disallowed_instance_type = "t2.large"
+
+# aws_instance resources the plan creates or updates. A replacement
+# (["delete", "create"]) counts as a create. Data sources and resources that
+# are only deleted or left unchanged are ignored.
+ec2_instances = filter tfplan.resource_changes as _, rc {
+	rc.mode is "managed" and
+	rc.type is "aws_instance" and
+	(rc.change.actions contains "create" or rc.change.actions contains "update")
+}
+
+# Instances in that set that use the disallowed type. "else null" covers a
+# value that is not known until apply, so it is not treated as t2.large.
+violations = filter ec2_instances as _, rc {
+	(rc.change.after.instance_type else null) is disallowed_instance_type
+}
+
+# Passes only when no instance in the plan uses the disallowed type.
+main = rule {
+	length(violations) is 0
+}
